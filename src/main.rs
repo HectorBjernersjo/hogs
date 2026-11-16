@@ -8,9 +8,9 @@
 //! en hink för allt utanför tmux. Default beskärs outputen till det som
 //! faktiskt förklarar förbrukningen; `--all` visar allt.
 //!
-//! Varje rad visar både minne och CPU. Sortering och stapel följer ett av
-//! måtten, minne (default) eller CPU (`--cpu`), men en rad visas om den är
-//! stor i något av dem.
+//! Varje rad visar minne, CPU och disk-IO. Sortering och stapel följer ett
+//! av måtten, minne (default), CPU (`--cpu`) eller IO (`--io`), men en rad
+//! visas om den är stor i något av dem.
 //!
 //! Minne: RAM + swap, eftersom båda frigörs när processen dör. RAM är PSS
 //! och swap SwapPss ur /proc/<pid>/smaps_rollup när det går att läsa (delade
@@ -24,11 +24,21 @@
 //! mätfönstret och kostar ingen extra tid. Visas i procent av en kärna, så
 //! 400 % är fyra fulla kärnor. ttops eget arbete räknas inte.
 //!
+//! IO: read_bytes + write_bytes ur /proc/<pid>/io under samma fönster, i
+//! byte per sekund. Det är disk-IO, inte läsningar ur page cache. Skrivning
+//! räknas när processen smutsar sidan, även om disken skriver den senare.
+//! Bara egna processer går att läsa; containrar räknas ur cgroupens io.stat.
+//! Det de fysiska diskarna gjort som ingen process står för (andra
+//! användares processer, swap, filsystemets egna skrivningar, sena
+//! writebacks) blir raden [other IO], så totalen stämmer med diskarna.
+//! Trycket (PSI ur /proc/pressure) mäts också över fönstret: hur stor del
+//! av tiden något fick vänta på CPU, minne eller IO.
+//!
 //! Sessionstillhörighet: förälderkedjan upp till en tmux-pane-pid. Faller
 //! tillbaka på TMUX_PANE i processens environ — det fångar föräldralösa
 //! daemons (t.ex. MSBuild-noder med PPID 1) som annars ser sessionslösa ut.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::IsTerminal;
@@ -57,6 +67,7 @@ const CONTAINERS: &str = "[containers]";
 const VMS: &str = "[VMs]";
 const ZRAM: &str = "[zram]";
 const ZSWAP: &str = "[zswap]";
+const OTHER_IO: &str = "[other IO]";
 const BAR_WIDTH: usize = 20;
 // Längre namn kortas, så att ett långt klusternamn inte breddar hela tabellen.
 const NAME_MAX: usize = 40;
@@ -66,6 +77,8 @@ const ROW_MIN_PERCENT: u64 = 1;
 const SESSION_MIN_PERCENT: u64 = 2;
 // CPU under 2 % av en kärna är brus och tar inte en egen rad.
 const CPU_FLOOR: u64 = 200;
+// IO under 1 MB/s likaså.
+const IO_FLOOR: u64 = 1 << 20;
 const CPU_SAMPLE: Duration = Duration::from_secs(1);
 // Linux-default; libc::sysconf(_SC_CLK_TCK) hade varit rätt men kostar ett beroende.
 const CLK_TCK: u64 = 100;
@@ -75,16 +88,18 @@ const CLK_TCK: u64 = 100;
 enum Metric {
     Mem,
     Cpu,
+    Io,
 }
 
 impl Metric {
-    const ALL: [Metric; 2] = [Metric::Mem, Metric::Cpu];
+    const ALL: [Metric; 3] = [Metric::Mem, Metric::Cpu, Metric::Io];
 
     /// Minsta värde som kan ge en egen rad.
     fn floor(self) -> u64 {
         match self {
             Metric::Mem => 1,
             Metric::Cpu => CPU_FLOOR,
+            Metric::Io => IO_FLOOR,
         }
     }
 }
@@ -96,7 +111,9 @@ struct Proc {
     ram: u64,  // bytes
     swap: u64, // bytes
     pss: bool,
-    cpu: u64, // hundradels procent av en kärna, under mätfönstret
+    cpu: u64,                      // hundradels procent av en kärna, under mätfönstret
+    read: u64,                     // byte per sekund från disk, under mätfönstret
+    write: u64,                    // byte per sekund till disk
     tmux_pane_env: Option<String>, // "%194"
     cgroup: Option<String>,
     vm: Option<String>, // qemus -name
@@ -104,9 +121,11 @@ struct Proc {
 
 #[derive(Default)]
 struct Usage {
-    ram: u64,  // bytes
-    swap: u64, // bytes
-    cpu: u64,  // hundradels procent av en kärna
+    ram: u64,   // bytes
+    swap: u64,  // bytes
+    cpu: u64,   // hundradels procent av en kärna
+    read: u64,  // byte per sekund från disk
+    write: u64, // byte per sekund till disk
 }
 
 impl Usage {
@@ -114,24 +133,32 @@ impl Usage {
         self.ram += o.ram;
         self.swap += o.swap;
         self.cpu += o.cpu;
+        self.read += o.read;
+        self.write += o.write;
     }
 
     fn mem(&self) -> u64 {
         self.ram + self.swap
     }
 
+    fn io(&self) -> u64 {
+        self.read + self.write
+    }
+
     fn get(&self, m: Metric) -> u64 {
         match m {
             Metric::Mem => self.mem(),
             Metric::Cpu => self.cpu,
+            Metric::Io => self.io(),
         }
     }
 
-    /// Sorteringsnyckel: måttet, och vid lika det andra.
+    /// Sorteringsnyckel: måttet, och vid lika minne (eller CPU för minne).
     fn rank(&self, m: Metric) -> (u64, u64) {
         match m {
             Metric::Mem => (self.mem(), self.cpu),
             Metric::Cpu => (self.cpu, self.mem()),
+            Metric::Io => (self.io(), self.mem()),
         }
     }
 }
@@ -186,8 +213,11 @@ fn main() {
             "-a" | "--all" => all = true,
             "-c" | "--cpu" => sort = Metric::Cpu,
             "-m" | "--mem" => sort = Metric::Mem,
+            "-i" | "--io" => sort = Metric::Io,
             "-h" | "--help" => {
-                out!("ttop [--mem|--cpu] [--all]\n  memory (RAM + swap) and CPU per tmux session; CPU is sampled for at least one second\n  containers, VMs and Kubernetes outside tmux get one row per container, VM or cluster\n  --mem  sort by memory (default)\n  --cpu  sort by CPU\n  --all  show every row and session");
+                out!(
+                    "ttop [--mem|--cpu|--io] [--all]\n  memory (RAM + swap), CPU and disk IO per tmux session; CPU and IO are sampled for at least one second\n  containers, VMs and Kubernetes outside tmux get one row per container, VM or cluster\n  --mem  sort by memory (default)\n  --cpu  sort by CPU\n  --io   sort by disk IO (read + write)\n  --all  show every row and session"
+                );
                 return;
             }
             _ => {
@@ -200,9 +230,9 @@ fn main() {
         on: std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none(),
     };
 
-    let start = CpuStart::take();
+    let start = Start::take();
     let mut procs = read_procs();
-    let cpu = start.finish(&mut procs);
+    let sample = start.finish(&mut procs);
     let (pane_pid_to_session, pane_id_to_session) = tmux_panes();
     let ppid: HashMap<u32, u32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
 
@@ -211,13 +241,23 @@ fn main() {
     let mut containers = containers::Collector::default();
     let mut any_rss_fallback = false;
     for p in &procs {
-        let usage = Usage { ram: p.ram, swap: p.swap, cpu: p.cpu };
+        let usage = Usage {
+            ram: p.ram,
+            swap: p.swap,
+            cpu: p.cpu,
+            read: p.read,
+            write: p.write,
+        };
         // En egen cgroup (libvirt) går före qemus namn: den räknas exakt.
-        let member = p.cgroup.as_deref().and_then(containers::classify).or_else(|| {
-            let name = p.vm.clone()?;
-            Some(containers::vm(p.cgroup.as_deref(), name))
-        });
-        if usage.mem() == 0 && usage.cpu == 0 {
+        let member = p
+            .cgroup
+            .as_deref()
+            .and_then(containers::classify)
+            .or_else(|| {
+                let name = p.vm.clone()?;
+                Some(containers::vm(p.cgroup.as_deref(), name))
+            });
+        if usage.mem() == 0 && usage.cpu == 0 && usage.io() == 0 {
             // Kärntrådar, sovande processer m.m. En sovande pod ska ändå
             // räknas i sitt klusters antal pods.
             if let Some(m) = member {
@@ -227,7 +267,10 @@ fn main() {
         }
         // tmux vinner över containern: kör tmux själv i en container
         // (distrobox, toolbox) ska sessionerna ändå synas som sessioner.
-        let session = match (session_of(p, &ppid, &pane_pid_to_session, &pane_id_to_session), member) {
+        let session = match (
+            session_of(p, &ppid, &pane_pid_to_session, &pane_id_to_session),
+            member,
+        ) {
             (Some(s), m) => {
                 if let Some(m) = m {
                     containers.mark_in_tmux(m);
@@ -246,30 +289,53 @@ fn main() {
             Some(vm) => format!("qemu {vm}"),
             None => p.name.clone(),
         };
-        let e = by_session.entry(session).or_default().entry(row).or_default();
+        let e = by_session
+            .entry(session)
+            .or_default()
+            .entry(row)
+            .or_default();
         e.0 += 1;
         e.1.add(&usage);
     }
-    let (groups, groups_rss) = containers.groups(&cpu.cgroups);
+    let (groups, groups_rss) = containers.groups(&sample.cgroups);
     any_rss_fallback |= groups_rss;
     for g in groups {
         let bucket = if g.vm { VMS } else { CONTAINERS };
-        by_session.entry(bucket.to_string()).or_default().insert(g.name, (g.procs, g.usage));
+        by_session
+            .entry(bucket.to_string())
+            .or_default()
+            .insert(g.name, (g.procs, g.usage));
     }
+    let attributed = sum(by_session
+        .values()
+        .flat_map(|types| types.values().map(|(_, u)| u)));
     let swaps = read_swaps();
     let zswap = read_zswap();
-    let mut kernel_row = |name: &str, ram: u64| {
+    let mut kernel_row = |name: &str, usage: Usage| {
         by_session
             .entry(OUTSIDE.to_string())
             .or_default()
-            .insert(name.to_string(), (0, Usage { ram, ..Default::default() }));
+            .insert(name.to_string(), (0, usage));
+    };
+    let ram = |ram| Usage {
+        ram,
+        ..Default::default()
     };
     let zram: Vec<&SwapDev> = swaps.iter().filter(|d| d.zram_ram.is_some()).collect();
     if !zram.is_empty() {
-        kernel_row(ZRAM, zram.iter().filter_map(|d| d.zram_ram).sum());
+        kernel_row(ZRAM, ram(zram.iter().filter_map(|d| d.zram_ram).sum()));
     }
     if let Some(z) = zswap.as_ref().filter(|z| z.ram > 0) {
-        kernel_row(ZSWAP, z.ram);
+        kernel_row(ZSWAP, ram(z.ram));
+    }
+    let disk = sample.disk_total();
+    let other = Usage {
+        read: disk.read.saturating_sub(attributed.read),
+        write: disk.write.saturating_sub(attributed.write),
+        ..Default::default()
+    };
+    if other.io() > 0 {
+        kernel_row(OTHER_IO, other);
     }
 
     let mut sessions: Vec<Session> = by_session
@@ -289,7 +355,10 @@ fn main() {
 
     // Sessioner under gränsen i båda måtten kollapsar till en samlingsrad.
     let n_show = show_first(&mut sessions, |i, s| {
-        all || i == 0 || Metric::ALL.iter().any(|&m| notable(m, &s.total, &grand, SESSION_MIN_PERCENT))
+        all || i == 0
+            || Metric::ALL
+                .iter()
+                .any(|&m| notable(m, &s.total, &grand, SESSION_MIN_PERCENT))
     });
     // En rad visas om den är stor i ett mått där sessionen själv är stor.
     // Annars skulle en session som bara syns för sin CPU visa varje liten
@@ -297,16 +366,21 @@ fn main() {
     let visible: Vec<usize> = sessions[..n_show]
         .iter_mut()
         .map(|s| {
-            let ms: Vec<Metric> =
-                Metric::ALL.into_iter().filter(|&m| notable(m, &s.total, &grand, SESSION_MIN_PERCENT)).collect();
+            let ms: Vec<Metric> = Metric::ALL
+                .into_iter()
+                .filter(|&m| notable(m, &s.total, &grand, SESSION_MIN_PERCENT))
+                .collect();
             let total = &s.total;
             show_first(&mut s.rows, |i, r| {
-                all || i == 0 || ms.iter().any(|&m| notable(m, &r.usage, total, ROW_MIN_PERCENT))
+                all || i == 0
+                    || ms
+                        .iter()
+                        .any(|&m| notable(m, &r.usage, total, ROW_MIN_PERCENT))
             })
         })
         .collect();
 
-    let sys = system_rows(&grand, &swaps, zswap.as_ref(), &cpu);
+    let sys = system_rows(&grand, &swaps, zswap.as_ref(), &sample);
     // Processnamn indenteras två steg under sessionen; alla tabeller delar kolumner.
     let name_w = sessions[..n_show]
         .iter()
@@ -319,7 +393,12 @@ fn main() {
         .max()
         .unwrap_or(0)
         .clamp(22, NAME_MAX);
-    let t = Table { sort, name_w, grand: grand.get(sort), paint };
+    let t = Table {
+        sort,
+        name_w,
+        grand: grand.get(sort),
+        paint,
+    };
     let procs_in = |rows: &[Row]| rows.iter().map(|r| r.count).sum::<u32>();
 
     // Stigande ordning: det största hamnar längst ner, närmast prompten.
@@ -343,7 +422,11 @@ fn main() {
         if k < s.rows.len() {
             let rest = &s.rows[k..];
             // Processrader är processtyper; container- och VM-rader är redan en per enhet.
-            let what = if s.name == CONTAINERS || s.name == VMS { "more" } else { "more types" };
+            let what = if s.name == CONTAINERS || s.name == VMS {
+                "more"
+            } else {
+                "more types"
+            };
             t.row(
                 &format!("  … {} {what}", rest.len()),
                 procs_in(rest),
@@ -353,7 +436,12 @@ fn main() {
         }
     }
     t.rule();
-    t.row("total", sessions.iter().map(|s| procs_in(&s.rows)).sum(), &grand, Style::Total);
+    t.row(
+        "total",
+        sessions.iter().map(|s| procs_in(&s.rows)).sum(),
+        &grand,
+        Style::Total,
+    );
     if any_rss_fallback {
         out!(
             "{}",
@@ -387,7 +475,7 @@ struct Table {
     paint: Paint,
 }
 
-const N_VALS: usize = 4;
+const N_VALS: usize = 5;
 
 impl Table {
     fn text(&self, name: &str, count: &str, vals: &[String]) -> String {
@@ -401,11 +489,23 @@ impl Table {
 
     fn header(&self) {
         let legend = match self.sort {
-            Metric::Mem => format!("{} RAM  {} swap", self.paint.w(Paint::CYAN, "█"), self.paint.w(Paint::MAGENTA, "▓")),
+            Metric::Mem => format!(
+                "{} RAM  {} swap",
+                self.paint.w(Paint::CYAN, "█"),
+                self.paint.w(Paint::MAGENTA, "▓")
+            ),
             Metric::Cpu => format!("{} CPU", self.paint.w(Paint::BLUE, "█")),
+            Metric::Io => format!(
+                "{} read  {} write",
+                self.paint.w(Paint::GREEN, "█"),
+                self.paint.w(Paint::YELLOW, "▓")
+            ),
         };
-        let cols = ["total", "RAM", "swap", "CPU"].map(String::from);
-        let head = format!("{}  {legend}", self.paint.w(Paint::DIM, &self.text("", "procs", &cols)));
+        let cols = ["total", "RAM", "swap", "CPU", "IO"].map(String::from);
+        let head = format!(
+            "{}  {legend}",
+            self.paint.w(Paint::DIM, &self.text("", "procs", &cols))
+        );
         out!("{}", head.trim_end());
     }
 
@@ -416,19 +516,33 @@ impl Table {
 
     /// count 0 lämnar antal tomt, t.ex. för zram som inte är en process.
     fn row(&self, name: &str, count: u32, u: &Usage, style: Style) {
-        let count = if count == 0 { String::new() } else { count.to_string() };
+        let count = if count == 0 {
+            String::new()
+        } else {
+            count.to_string()
+        };
         let or_dash = |v: u64, f: fn(u64) -> String| if v == 0 { "–".to_string() } else { f(v) };
-        let vals = [or_dash(u.mem(), human), or_dash(u.ram, human), or_dash(u.swap, human), or_dash(u.cpu, cpu)];
+        let vals = [
+            or_dash(u.mem(), human),
+            or_dash(u.ram, human),
+            or_dash(u.swap, human),
+            or_dash(u.cpu, cpu),
+            or_dash(u.io(), io_rate),
+        ];
         let text = self.text(name, &count, &vals);
         let text = match style {
             Style::Head | Style::Total => self.paint.w(Paint::BOLD, &text),
             Style::Normal => text,
             Style::Dim => self.paint.w(Paint::DIM, &text),
         };
-        out!("{}", format!("{text}  {}", self.share_bar(u, style)).trim_end());
+        out!(
+            "{}",
+            format!("{text}  {}", self.share_bar(u, style)).trim_end()
+        );
     }
 
-    /// Sorteringsmåttets andel av totalen; för minne uppdelad i RAM och swap.
+    /// Sorteringsmåttets andel av totalen; för minne uppdelad i RAM och swap,
+    /// för IO i läsning och skrivning.
     /// Samma skala på alla rader, så staplarna går att jämföra mellan
     /// sessioner. Räknas i åttondelar av ett tecken, så även en procent syns;
     /// RAM-delen avrundas till hela tecken.
@@ -444,34 +558,44 @@ impl Table {
         let total = eighths(u.get(self.sort)).min(BAR_WIDTH * 8);
         let head = match self.sort {
             Metric::Mem => (eighths(u.ram) + 4) / 8,
+            Metric::Io => (eighths(u.read) + 4) / 8,
             Metric::Cpu => total / 8,
         }
         .min(total / 8);
-        let rest = total - head * 8; // swap, eller CPU:s sista bråkdel
+        let rest = total - head * 8; // swap, skrivning, eller CPU:s sista bråkdel
         let (head_c, rest_c) = match (style, self.sort) {
             (Style::Dim, _) => (Paint::DIM, Paint::DIM),
             (_, Metric::Mem) => (Paint::CYAN, Paint::MAGENTA),
+            (_, Metric::Io) => (Paint::GREEN, Paint::YELLOW),
             (_, Metric::Cpu) => (Paint::BLUE, Paint::BLUE),
         };
-        let full = if self.sort == Metric::Mem { "▓" } else { "█" };
+        let full = if self.sort == Metric::Cpu {
+            "█"
+        } else {
+            "▓"
+        };
         let tail = format!("{}{}", full.repeat(rest / 8), PARTIAL[rest % 8]);
-        format!("{}{}", self.paint.w(head_c, &"█".repeat(head)), self.paint.w(rest_c, &tail))
+        format!(
+            "{}{}",
+            self.paint.w(head_c, &"█".repeat(head)),
+            self.paint.w(rest_c, &tail)
+        )
     }
 
-    /// RAM, swap-enheterna och CPU, i samma kolumner som tabellen ovanför,
-    /// så att fyllnadsstaplarna hamnar under andelsstaplarna.
+    /// RAM, swap-enheterna, CPU och IO, i samma kolumner som tabellen
+    /// ovanför (ett steg in), så att fyllnadsstaplarna hamnar under
+    /// andelsstaplarna.
     fn system(&self, rows: &[SysRow]) {
-        let cols = ["used", "total", "free", "%"].map(String::from);
+        let cols = ["", "used", "total", "free", "%"].map(String::from);
         out!("{}", self.paint.w(Paint::DIM, &self.text("", "", &cols)));
         for r in rows {
-            let pct = if r.size > 0 { r.used * 100 / r.size } else { 0 };
-            let free = r.size.saturating_sub(r.used);
-            let vals = [(r.fmt)(r.used), (r.fmt)(r.size), (r.fmt)(free), format!("{pct}%")];
+            let [used, total, free] = r.vals.clone();
+            let vals = [String::new(), used, total, free, format!("{}%", r.pct)];
             let text = self.text(&r.name, "", &vals);
             out!(
                 "{}  {}  {}",
                 self.paint.w(Paint::BOLD, &text),
-                fill_bar(pct, self.paint),
+                fill_bar(r.pct, self.paint),
                 self.paint.w(Paint::DIM, &r.note),
             );
         }
@@ -529,8 +653,12 @@ fn show_first<T>(items: &mut Vec<T>, show: impl Fn(usize, &T) -> bool) -> usize 
 }
 
 fn pids() -> Vec<u32> {
-    let Ok(dir) = fs::read_dir("/proc") else { return Vec::new() };
-    dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+    let Ok(dir) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect()
 }
 
 /// Det dyra: smaps_rollup för varje process. Körs inuti CPU-mätfönstret.
@@ -538,7 +666,9 @@ fn read_procs() -> Vec<Proc> {
     let mut out = Vec::new();
     for pid in pids() {
         let base = format!("/proc/{pid}");
-        let Ok(status) = fs::read_to_string(format!("{base}/status")) else { continue };
+        let Ok(status) = fs::read_to_string(format!("{base}/status")) else {
+            continue;
+        };
         let mut comm = String::new();
         let mut ppid = 0u32;
         let mut rss_kb = 0u64;
@@ -565,6 +695,8 @@ fn read_procs() -> Vec<Proc> {
             swap: swap_kb * 1024,
             pss,
             cpu: 0,
+            read: 0,
+            write: 0,
             tmux_pane_env: tmux_pane_from_environ(&base),
             cgroup: containers::cgroup_path(pid),
             vm: containers::qemu_name(&argv),
@@ -573,75 +705,154 @@ fn read_procs() -> Vec<Proc> {
     out
 }
 
-/// Första CPU-avläsningen: maskinen, varje process och varje containers
-/// cgroup. Den andra görs av `finish`, efter att minnet lästs.
-struct CpuStart {
+/// Första avläsningen: CPU-tid och disk-IO för maskinen, varje process och
+/// varje containers cgroup, plus trycket. Den andra görs av `finish`, efter
+/// att minnet lästs.
+struct Start {
     at: Instant,
     machine: Option<(u64, u64)>,
-    procs: HashMap<u32, u64>,
-    cgroups: HashMap<String, u64>,
+    cpu: HashMap<u32, u64>,
+    io: HashMap<u32, (u64, u64)>,
+    cgroups: HashMap<String, containers::Counters>,
+    disks: Vec<Disk>,
+    swap_io: Option<u64>,
+    pressure: Pressure,
 }
 
-/// CPU under mätfönstret, i hundradels procent av en kärna.
-struct Cpu {
+/// Mätfönstret: CPU, IO och tryck.
+struct Sample {
     secs: f64,
     cores: u64,
     /// Hela maskinen enligt /proc/stat, utan ttop själv. Räknar till
     /// skillnad från processerna även de som hann avslutas.
     machine: Option<u64>,
-    cgroups: HashMap<String, u64>,
+    cgroups: HashMap<String, containers::Counters>,
+    /// read/write i byte per sekund, busy i procent.
+    disks: Vec<Disk>,
+    /// Swap till och från disk (inte zram), byte per sekund.
+    swap_io: Option<u64>,
+    /// Procent av fönstret.
+    pressure: Pressure,
 }
 
-impl CpuStart {
-    fn take() -> CpuStart {
+impl Sample {
+    fn disk_total(&self) -> Usage {
+        let mut u = Usage::default();
+        for d in &self.disks {
+            u.read += d.read;
+            u.write += d.write;
+        }
+        u
+    }
+}
+
+impl Start {
+    fn take() -> Start {
         let at = Instant::now();
         let machine = machine_ticks().map(|(busy, all, _)| (busy, all));
-        let mut procs = HashMap::new();
+        let disks = read_disks();
+        let devs = dev_set(&disks);
+        let mut cpu = HashMap::new();
+        let mut io = HashMap::new();
         let mut cgroups = HashMap::new();
         for pid in pids() {
             if let Some(t) = cpu_ticks(pid) {
-                procs.insert(pid, t);
+                cpu.insert(pid, t);
             }
-            let Some(m) = containers::cgroup_path(pid).as_deref().and_then(containers::classify) else { continue };
-            if !cgroups.contains_key(&m.dir)
-                && let Some(usec) = containers::cpu_usec(&m.dir)
-            {
-                cgroups.insert(m.dir, usec);
+            if let Some(v) = proc_io(pid) {
+                io.insert(pid, v);
             }
+            let Some(m) = containers::cgroup_path(pid)
+                .as_deref()
+                .and_then(containers::classify)
+            else {
+                continue;
+            };
+            cgroups
+                .entry(m.dir)
+                .or_insert_with_key(|dir| containers::counters(dir, &devs));
         }
-        CpuStart { at, machine, procs, cgroups }
+        Start {
+            at,
+            machine,
+            cpu,
+            io,
+            cgroups,
+            disks,
+            swap_io: swap_io(),
+            pressure: Pressure::read(),
+        }
     }
 
     /// Väntar tills fönstret är minst CPU_SAMPLE och sätter varje process
-    /// cpu. En process som startat under fönstret räknas från noll; en som
-    /// dött får 0.
-    fn finish(self, procs: &mut [Proc]) -> Cpu {
+    /// cpu och IO. En process som startat under fönstret räknas från noll;
+    /// en som dött får 0.
+    fn finish(self, procs: &mut [Proc]) -> Sample {
         if let Some(rest) = CPU_SAMPLE.checked_sub(self.at.elapsed()) {
             thread::sleep(rest);
         }
         let secs = self.at.elapsed().as_secs_f64();
         let rate = |seconds: f64| (seconds / secs * 10_000.0).round() as u64;
+        let per_sec =
+            |after: u64, before: u64| (after.saturating_sub(before) as f64 / secs).round() as u64;
         let me = std::process::id();
         let mut own = 0;
         for p in procs.iter_mut() {
-            let Some(after) = cpu_ticks(p.pid) else { continue };
-            let delta = after.saturating_sub(self.procs.get(&p.pid).copied().unwrap_or(0));
-            let v = rate(delta as f64 / CLK_TCK as f64);
-            if p.pid == me {
-                own = v; // smaps-läsningen; den mäter vi inte
-            } else {
-                p.cpu = v;
+            let seen = self.cpu.contains_key(&p.pid);
+            if let Some(after) = cpu_ticks(p.pid) {
+                let delta = after.saturating_sub(self.cpu.get(&p.pid).copied().unwrap_or(0));
+                let v = rate(delta as f64 / CLK_TCK as f64);
+                if p.pid == me {
+                    own = v; // smaps-läsningen; den mäter vi inte
+                } else {
+                    p.cpu = v;
+                }
+            }
+            // Fanns processen men gick inte att läsa då finns inget att jämföra med.
+            let before = match self.io.get(&p.pid) {
+                Some(&v) => Some(v),
+                None if seen => None,
+                None => Some((0, 0)),
+            };
+            if let (Some((r0, w0)), Some((r1, w1))) = (before, proc_io(p.pid))
+                && p.pid != me
+            {
+                p.read = per_sec(r1, r0);
+                p.write = per_sec(w1, w0);
             }
         }
+        let devs = dev_set(&self.disks);
         let cgroups = self
             .cgroups
             .into_iter()
-            .filter_map(|(dir, before)| {
-                let after = containers::cpu_usec(&dir)?;
-                let v = rate(after.saturating_sub(before) as f64 / 1e6);
-                Some((dir, v))
+            .map(|(dir, before)| {
+                let after = containers::counters(&dir, &devs);
+                let cpu = before
+                    .cpu
+                    .zip(after.cpu)
+                    .map(|(b, a)| rate(a.saturating_sub(b) as f64 / 1e6));
+                let io = before
+                    .io
+                    .zip(after.io)
+                    .map(|((r0, w0), (r1, w1))| (per_sec(r1, r0), per_sec(w1, w0)));
+                (dir, containers::Counters { cpu, io })
             })
             .collect();
+        let disks = read_disks()
+            .into_iter()
+            .filter_map(|after| {
+                let before = self.disks.iter().find(|d| d.name == after.name)?;
+                let busy_ms = after.busy.saturating_sub(before.busy) as f64;
+                Some(Disk {
+                    read: per_sec(after.read, before.read),
+                    write: per_sec(after.write, before.write),
+                    busy: ((busy_ms / (secs * 1000.0)) * 100.0).round().min(100.0) as u64,
+                    ..after
+                })
+            })
+            .collect();
+        let swap_io = self.swap_io.zip(swap_io()).map(|(b, a)| per_sec(a, b));
+        let pressure = Pressure::read().since(&self.pressure, secs);
         let now = machine_ticks();
         let cores = now.map_or(1, |(_, _, n)| n);
         // Andel av alla kärnors tid: tåligt mot att avläsningarna inte
@@ -651,8 +862,174 @@ impl CpuStart {
             let busy = b1.saturating_sub(b0);
             Some(((busy as f64 / all as f64) * cores as f64 * 10_000.0).round() as u64)
         });
-        Cpu { secs, cores, machine: machine.map(|m| m.saturating_sub(own)), cgroups }
+        Sample {
+            secs,
+            cores,
+            machine: machine.map(|m| m.saturating_sub(own)),
+            cgroups,
+            disks,
+            swap_io,
+            pressure,
+        }
     }
+}
+
+/// (read_bytes, write_bytes) ur /proc/<pid>/io: det som faktiskt gått till
+/// eller från disk. Kräver att man äger processen.
+fn proc_io(pid: u32) -> Option<(u64, u64)> {
+    let io = fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+    let field = |key: &str| {
+        io.lines()
+            .find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok())
+    };
+    Some((field("read_bytes:")?, field("write_bytes:")?))
+}
+
+/// En fysisk disk. Staplade enheter (dm, loop, md) skulle räkna samma IO
+/// igen och zram är minne; ingen av dem har en `device` i sysfs.
+struct Disk {
+    name: String,
+    dev: String, // "8:16"
+    read: u64,   // byte; efter mätfönstret byte per sekund
+    write: u64,
+    busy: u64, // ms med IO på gång; efter mätfönstret procent
+}
+
+fn read_disks() -> Vec<Disk> {
+    let Ok(dir) = fs::read_dir("/sys/block") else {
+        return Vec::new();
+    };
+    let physical: HashMap<String, String> = dir
+        .flatten()
+        .filter(|e| e.path().join("device").exists())
+        .filter_map(|e| {
+            let dev = fs::read_to_string(e.path().join("dev"))
+                .ok()?
+                .trim()
+                .to_string();
+            Some((e.file_name().to_str()?.to_string(), dev))
+        })
+        .collect();
+    let Ok(stats) = fs::read_to_string("/proc/diskstats") else {
+        return Vec::new();
+    };
+    stats
+        .lines()
+        .filter_map(|l| parse_diskstat(l, &physical))
+        .collect()
+}
+
+/// En rad ur /proc/diskstats: maj min namn, sedan bl.a. lästa sektorer
+/// (fält 6), skrivna sektorer (fält 10) och ms med IO på gång (fält 13).
+/// Sektorerna är alltid 512 byte här, oavsett diskens egen sektorstorlek.
+fn parse_diskstat(line: &str, physical: &HashMap<String, String>) -> Option<Disk> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    let name = *f.get(2)?;
+    let dev = physical.get(name)?.clone();
+    let n = |i: usize| f.get(i)?.parse::<u64>().ok();
+    Some(Disk {
+        name: name.to_string(),
+        dev,
+        read: n(5)? * 512,
+        write: n(9)? * 512,
+        busy: n(12)?,
+    })
+}
+
+fn dev_set(disks: &[Disk]) -> HashSet<String> {
+    disks.iter().map(|d| d.dev.clone()).collect()
+}
+
+/// Swappad IO som inte gått till zram, i byte: alla swappade sidor ur
+/// /proc/vmstat minus det zram-enheterna läst och skrivit.
+fn swap_io() -> Option<u64> {
+    const PAGE: u64 = 4096;
+    let vmstat = fs::read_to_string("/proc/vmstat").ok()?;
+    let pages: u64 = vmstat
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("pswpin ")
+                .or_else(|| l.strip_prefix("pswpout "))
+        })
+        .filter_map(|v| v.trim().parse::<u64>().ok())
+        .sum();
+    let zram: u64 = fs::read_to_string("/proc/diskstats")
+        .ok()?
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            f.get(2)?.starts_with("zram").then_some(())?;
+            Some((f.get(5)?.parse::<u64>().ok()? + f.get(9)?.parse::<u64>().ok()?) * 512)
+        })
+        .sum();
+    Some((pages * PAGE).saturating_sub(zram))
+}
+
+/// Stall: hur länge någon (some) respektive alla (full) icke-vilande
+/// uppgifter väntat. Ur `read` är det summor i mikrosekunder, ur `since`
+/// procent av fönstret. CPU:s full är inte meningsfull på systemnivå.
+#[derive(Clone, Copy)]
+struct Stall {
+    some: u64,
+    full: u64,
+}
+
+/// PSI ur /proc/pressure; None utan CONFIG_PSI eller med psi=0.
+struct Pressure {
+    cpu: Option<Stall>,
+    memory: Option<Stall>,
+    io: Option<Stall>,
+}
+
+impl Pressure {
+    fn read() -> Pressure {
+        let stall =
+            |res: &str| parse_pressure(&fs::read_to_string(format!("/proc/pressure/{res}")).ok()?);
+        Pressure {
+            cpu: stall("cpu"),
+            memory: stall("memory"),
+            io: stall("io"),
+        }
+    }
+
+    /// Andelen av fönstret som gått åt till att vänta, i procent. Samma
+    /// fönster som allt annat, istället för kernelns avg10.
+    fn since(&self, before: &Pressure, secs: f64) -> Pressure {
+        let pct = |a: Option<Stall>, b: Option<Stall>| {
+            let (a, b) = (a?, b?);
+            let p = |x: u64, y: u64| {
+                (x.saturating_sub(y) as f64 / (secs * 1e4))
+                    .round()
+                    .min(100.0) as u64
+            };
+            Some(Stall {
+                some: p(a.some, b.some),
+                full: p(a.full, b.full),
+            })
+        };
+        Pressure {
+            cpu: pct(self.cpu, before.cpu),
+            memory: pct(self.memory, before.memory),
+            io: pct(self.io, before.io),
+        }
+    }
+}
+
+/// "some avg10=… total=N" och "full … total=M" -> summorna.
+fn parse_pressure(s: &str) -> Option<Stall> {
+    let total = |kind: &str| {
+        s.lines()
+            .find(|l| l.starts_with(kind))?
+            .split_whitespace()
+            .find_map(|kv| kv.strip_prefix("total="))?
+            .parse::<u64>()
+            .ok()
+    };
+    // Äldre kärnor har ingen full-rad för cpu.
+    Some(Stall {
+        some: total("some ")?,
+        full: total("full ").unwrap_or(0),
+    })
 }
 
 /// (upptagen, totalt, antal kärnor) ur /proc/stat, i ticks över alla kärnor.
@@ -661,7 +1038,13 @@ fn machine_ticks() -> Option<(u64, u64, u64)> {
     let mut lines = stat.lines();
     // cpu user nice system idle iowait irq softirq steal guest guest_nice;
     // guest ingår redan i user.
-    let f: Vec<u64> = lines.next()?.split_whitespace().skip(1).take(8).filter_map(|v| v.parse().ok()).collect();
+    let f: Vec<u64> = lines
+        .next()?
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .filter_map(|v| v.parse().ok())
+        .collect();
     let all: u64 = f.iter().sum();
     let idle = f.get(3)? + f.get(4)?;
     let cores = lines.filter(|l| l.starts_with("cpu")).count() as u64;
@@ -684,7 +1067,9 @@ fn cpu_ticks(pid: u32) -> Option<u64> {
 /// istället — så MSBuild-noder heter "MSBuild", inte "dotnet".
 /// /proc/<pid>/cmdline som argv; tom för kärntrådar eller om den inte går att läsa.
 fn argv(base: &str) -> Vec<String> {
-    let Ok(raw) = fs::read(format!("{base}/cmdline")) else { return Vec::new() };
+    let Ok(raw) = fs::read(format!("{base}/cmdline")) else {
+        return Vec::new();
+    };
     raw.split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_string))
@@ -695,10 +1080,16 @@ fn proc_name(argv: &[String], comm: &str) -> String {
     // Processer som skriver om sin titel ("npm exec …") har mellanslag i
     // ett enda argv-fält; platta ut till tokens oavsett.
     let toks: Vec<&str> = argv.iter().flat_map(|a| a.split_whitespace()).collect();
-    let Some(first) = toks.first() else { return comm.to_string() };
+    let Some(first) = toks.first() else {
+        return comm.to_string();
+    };
     // Login-shells har argv0 "-zsh"; setproctitle-namn kan sluta med ":".
-    let name = basename(first).trim_start_matches('-').trim_end_matches(':');
-    const INTERPRETERS: &[&str] = &["node", "dotnet", "python", "python3", "ruby", "java", "bun", "deno", "mono"];
+    let name = basename(first)
+        .trim_start_matches('-')
+        .trim_end_matches(':');
+    const INTERPRETERS: &[&str] = &[
+        "node", "dotnet", "python", "python3", "ruby", "java", "bun", "deno", "mono",
+    ];
     if INTERPRETERS.contains(&name) {
         for t in &toks[1..] {
             if t.starts_with('-') {
@@ -725,13 +1116,21 @@ fn basename(path: &str) -> &str {
 
 /// "  1234 kB" -> 1234
 fn kb_value(v: &str) -> u64 {
-    v.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0)
+    v.split_whitespace()
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
 }
 
 /// (Pss, SwapPss) i kB ur smaps_rollup.
 fn pss_kb(base: &str) -> Option<(u64, u64)> {
     let rollup = fs::read_to_string(format!("{base}/smaps_rollup")).ok()?;
-    let field = |key: &str| rollup.lines().find_map(|l| l.strip_prefix(key)).map(kb_value);
+    let field = |key: &str| {
+        rollup
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(kb_value)
+    };
     Some((field("Pss:")?, field("SwapPss:").unwrap_or(0)))
 }
 
@@ -746,19 +1145,30 @@ struct Zswap {
 /// None när zswap är avslaget och tomt.
 fn read_zswap() -> Option<Zswap> {
     let mi = fs::read_to_string("/proc/meminfo").ok()?;
-    let param = |name: &str| fs::read_to_string(format!("/sys/module/zswap/parameters/{name}")).ok();
+    let param =
+        |name: &str| fs::read_to_string(format!("/sys/module/zswap/parameters/{name}")).ok();
     let enabled = param("enabled").is_some_and(|v| v.trim() == "Y");
     let (ram, data) = (meminfo(&mi, "Zswap:"), meminfo(&mi, "Zswapped:"));
     if !enabled && data == 0 {
         return None;
     }
-    let pct: u64 = param("max_pool_percent").and_then(|v| v.trim().parse().ok()).unwrap_or(20);
-    Some(Zswap { ram, data, limit: meminfo(&mi, "MemTotal:") * pct / 100 })
+    let pct: u64 = param("max_pool_percent")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(20);
+    Some(Zswap {
+        ram,
+        data,
+        limit: meminfo(&mi, "MemTotal:") * pct / 100,
+    })
 }
 
 /// Ett fält ur /proc/meminfo i bytes.
 fn meminfo(mi: &str, key: &str) -> u64 {
-    mi.lines().find_map(|l| l.strip_prefix(key)).map(kb_value).unwrap_or(0) * 1024
+    mi.lines()
+        .find_map(|l| l.strip_prefix(key))
+        .map(kb_value)
+        .unwrap_or(0)
+        * 1024
 }
 
 struct SwapDev {
@@ -770,7 +1180,9 @@ struct SwapDev {
 
 /// Swap-enheter ur /proc/swaps, i den ordning kernel fyller dem.
 fn read_swaps() -> Vec<SwapDev> {
-    let Ok(s) = fs::read_to_string("/proc/swaps") else { return Vec::new() };
+    let Ok(s) = fs::read_to_string("/proc/swaps") else {
+        return Vec::new();
+    };
     let mut devs: Vec<(i64, SwapDev)> = s
         .lines()
         .skip(1)
@@ -788,7 +1200,15 @@ fn read_swaps() -> Vec<SwapDev> {
                 .then(|| fs::read_to_string(format!("/sys/block/{name}/mm_stat")).ok())
                 .flatten()
                 .and_then(|m| m.split_whitespace().nth(2)?.parse().ok());
-            Some((prio, SwapDev { name, size: size * 1024, used: used * 1024, zram_ram }))
+            Some((
+                prio,
+                SwapDev {
+                    name,
+                    size: size * 1024,
+                    used: used * 1024,
+                    zram_ram,
+                },
+            ))
         })
         .collect();
     devs.sort_by(|a, b| b.0.cmp(&a.0));
@@ -808,7 +1228,12 @@ fn tmux_panes() -> (HashMap<u32, String>, HashMap<String, String>) {
     let mut by_pid = HashMap::new();
     let mut by_id = HashMap::new();
     let Ok(out) = Command::new("tmux")
-        .args(["list-panes", "-a", "-F", "#{pane_pid} #{pane_id} #{session_name}"])
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_pid} #{pane_id} #{session_name}",
+        ])
         .output()
     else {
         return (by_pid, by_id);
@@ -843,68 +1268,161 @@ fn session_of(
         }
     }
     // Föräldralös: TMUX_PANE i environ pekar ut panen som startade den.
-    p.tmux_pane_env.as_ref().and_then(|id| by_pane_id.get(id)).cloned()
+    p.tmux_pane_env
+        .as_ref()
+        .and_then(|id| by_pane_id.get(id))
+        .cloned()
 }
 
 struct SysRow {
     name: String,
-    used: u64,
-    size: u64,
-    fmt: fn(u64) -> String,
+    vals: [String; 3], // used, total, free
+    pct: u64,
     note: String,
 }
 
-/// En rad för RAM, en för zswap om den är på, en per swap-enhet och en för CPU.
-fn system_rows(grand: &Usage, swaps: &[SwapDev], zswap: Option<&Zswap>, sample: &Cpu) -> Vec<SysRow> {
-    let Ok(mi) = fs::read_to_string("/proc/meminfo") else { return Vec::new() };
+impl SysRow {
+    /// En resurs med storlek: used, total, free och hur full den är.
+    fn filled(name: String, used: u64, size: u64, fmt: fn(u64) -> String, note: String) -> SysRow {
+        let pct = (used * 100).checked_div(size).unwrap_or(0);
+        SysRow {
+            name,
+            vals: [fmt(used), fmt(size), fmt(size.saturating_sub(used))],
+            pct,
+            note,
+        }
+    }
+}
+
+/// En rad för RAM, en för zswap om den är på, en per swap-enhet, en för CPU
+/// och en för IO.
+fn system_rows(
+    grand: &Usage,
+    swaps: &[SwapDev],
+    zswap: Option<&Zswap>,
+    sample: &Sample,
+) -> Vec<SysRow> {
+    let Ok(mi) = fs::read_to_string("/proc/meminfo") else {
+        return Vec::new();
+    };
     let b = |key: &str| meminfo(&mi, key);
     let total = b("MemTotal:");
     let avail = b("MemAvailable:");
-    let kernel_ram = swaps.iter().filter_map(|d| d.zram_ram).sum::<u64>() + zswap.map_or(0, |z| z.ram);
+    let kernel_ram =
+        swaps.iter().filter_map(|d| d.zram_ram).sum::<u64>() + zswap.map_or(0, |z| z.ram);
     let compressed = |data: u64, ram: u64| format!("{:.1}× compressed", data as f64 / ram as f64);
-    let mut rows = vec![SysRow {
-        name: "RAM".to_string(),
-        used: total - avail,
-        size: total,
-        fmt: human,
-        note: format!("cache {} · processes {}", human(b("Cached:")), human(grand.ram - kernel_ram)),
-    }];
+    let pressure =
+        |s: Option<Stall>| s.map_or(String::new(), |s| format!(" · pressure {}%", s.some));
+    let mut rows = vec![SysRow::filled(
+        "RAM".to_string(),
+        total - avail,
+        total,
+        human,
+        format!(
+            "cache {} · processes {}{}",
+            human(b("Cached:")),
+            human(grand.ram - kernel_ram),
+            pressure(sample.pressure.memory)
+        ),
+    )];
     if let Some(z) = zswap {
-        let ratio = if z.ram > 0 { format!(" ({})", compressed(z.data, z.ram)) } else { String::new() };
-        rows.push(SysRow {
-            name: "zswap".to_string(),
-            used: z.ram,
-            size: z.limit,
-            fmt: human,
-            note: format!("{} data{ratio} · counted in the swap devices' used", human(z.data)),
-        });
+        let ratio = if z.ram > 0 {
+            format!(" ({})", compressed(z.data, z.ram))
+        } else {
+            String::new()
+        };
+        rows.push(SysRow::filled(
+            "zswap".to_string(),
+            z.ram,
+            z.limit,
+            human,
+            format!(
+                "{} data{ratio} · counted in the swap devices' used",
+                human(z.data)
+            ),
+        ));
     }
     for d in swaps {
         let note = match d.zram_ram {
-            Some(ram) if ram > 0 => format!("zram, uses {} RAM ({})", human(ram), compressed(d.used, ram)),
+            Some(ram) if ram > 0 => format!(
+                "zram, uses {} RAM ({})",
+                human(ram),
+                compressed(d.used, ram)
+            ),
             Some(_) => "zram".to_string(),
             None => "disk".to_string(),
         };
-        rows.push(SysRow { name: format!("swap {}", d.name), used: d.used, size: d.size, fmt: human, note });
+        rows.push(SysRow::filled(
+            format!("swap {}", d.name),
+            d.used,
+            d.size,
+            human,
+            note,
+        ));
     }
     if let Some(used) = sample.machine {
         let load = fs::read_to_string("/proc/loadavg")
             .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
             .unwrap_or_default();
-        rows.push(SysRow {
-            name: "CPU".to_string(),
+        rows.push(SysRow::filled(
+            "CPU".to_string(),
             used,
-            size: sample.cores * 10_000,
-            fmt: cpu,
-            note: format!(
-                "processes {} · {} cores · load {load} · sampled {:.1} s",
+            sample.cores * 10_000,
+            cpu,
+            format!(
+                "processes {} · {} cores · load {load}{} · sampled {:.1} s",
                 cpu(grand.cpu),
                 sample.cores,
+                pressure(sample.pressure.cpu),
                 sample.secs
             ),
-        });
+        ));
+    }
+    if let Some(row) = io_row(sample, swaps) {
+        rows.push(row);
     }
     rows
+}
+
+/// Diskarnas takt, och hur full IO:n är: trycket (andel av tiden något
+/// väntade på IO) när kerneln mäter det, annars den mest upptagna disken.
+fn io_row(sample: &Sample, swaps: &[SwapDev]) -> Option<SysRow> {
+    let busiest = sample
+        .disks
+        .iter()
+        .max_by_key(|d| (d.busy, d.read + d.write));
+    if busiest.is_none() && sample.pressure.io.is_none() {
+        return None;
+    }
+    let disk = sample.disk_total();
+    let mut note = Vec::new();
+    let pct = match sample.pressure.io {
+        Some(p) => {
+            note.push(format!("pressure {}% (full {}%)", p.some, p.full));
+            p.some
+        }
+        None => busiest.map_or(0, |d| d.busy),
+    };
+    if let Some(d) = busiest {
+        note.push(format!("{} {}% busy", d.name, d.busy));
+    }
+    note.push(format!("read {}", io_rate(disk.read)));
+    note.push(format!("write {}", io_rate(disk.write)));
+    let disk_swap = swaps.iter().any(|d| d.zram_ram.is_none());
+    if let Some(v) = sample.swap_io.filter(|&v| disk_swap && v > 0) {
+        note.push(format!("swap {}", io_rate(v)));
+    }
+    Some(SysRow {
+        name: "IO".to_string(),
+        vals: [io_rate(disk.io()), String::new(), String::new()],
+        pct,
+        note: note.join(" · "),
+    })
+}
+
+/// Byte per sekund -> "38 MB/s".
+fn io_rate(v: u64) -> String {
+    format!("{}/s", human(v))
 }
 
 /// Hundradels procent av en kärna -> "12.3%".
@@ -929,7 +1447,8 @@ fn human(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Metric, Usage, notable, shorten, show_first};
+    use super::{Metric, Usage, notable, parse_diskstat, parse_pressure, shorten, show_first};
+    use std::collections::HashMap;
 
     #[test]
     fn shown_items_first_in_order_and_a_lone_hidden_one_is_shown() {
@@ -943,17 +1462,87 @@ mod tests {
 
     #[test]
     fn cpu_noise_does_not_earn_a_row() {
-        let whole = Usage { cpu: 300, ..Default::default() };
-        let tiny = Usage { cpu: 100, ..Default::default() };
+        let whole = Usage {
+            cpu: 300,
+            ..Default::default()
+        };
+        let tiny = Usage {
+            cpu: 100,
+            ..Default::default()
+        };
         assert!(!notable(Metric::Cpu, &tiny, &whole, 1));
-        assert!(notable(Metric::Cpu, &Usage { cpu: 250, ..Default::default() }, &whole, 1));
+        assert!(notable(
+            Metric::Cpu,
+            &Usage {
+                cpu: 250,
+                ..Default::default()
+            },
+            &whole,
+            1
+        ));
         assert!(!notable(Metric::Mem, &tiny, &whole, 1));
+    }
+
+    #[test]
+    fn pressure_totals() {
+        let io = "some avg10=99.14 avg60=93.17 avg300=73.70 total=993794050\n\
+                  full avg10=67.78 avg60=61.05 avg300=45.33 total=623063764\n";
+        let s = parse_pressure(io).unwrap();
+        assert_eq!((s.some, s.full), (993794050, 623063764));
+        let cpu_without_full = "some avg10=5.02 avg60=5.84 avg300=8.66 total=357207843\n";
+        assert_eq!(parse_pressure(cpu_without_full).unwrap().full, 0);
+        assert!(parse_pressure("").is_none());
+    }
+
+    #[test]
+    fn diskstats_only_physical_disks() {
+        let physical = HashMap::from([("sdb".to_string(), "8:16".to_string())]);
+        let line = |name: &str| {
+            format!("   8      16 {name} 54199 0 3387536 900 80775 0 3595176 1200 0 4567 2100")
+        };
+        let d = parse_diskstat(&line("sdb"), &physical).unwrap();
+        assert_eq!(
+            (d.dev.as_str(), d.read, d.write, d.busy),
+            ("8:16", 3387536 * 512, 3595176 * 512, 4567)
+        );
+        assert!(parse_diskstat(&line("dm-0"), &physical).is_none());
+        assert!(parse_diskstat(&line("sdb1"), &physical).is_none());
+    }
+
+    #[test]
+    fn io_noise_does_not_earn_a_row() {
+        let whole = Usage {
+            write: 10 << 20,
+            ..Default::default()
+        };
+        assert!(!notable(
+            Metric::Io,
+            &Usage {
+                read: 512 << 10,
+                ..Default::default()
+            },
+            &whole,
+            1
+        ));
+        assert!(notable(
+            Metric::Io,
+            &Usage {
+                read: 1 << 20,
+                write: 1 << 20,
+                ..Default::default()
+            },
+            &whole,
+            1
+        ));
     }
 
     #[test]
     fn shorten_keeps_the_count_suffix() {
         assert_eq!(shorten("k3d abc · 3 pods", 40), "k3d abc · 3 pods");
-        assert_eq!(shorten("k3d gbandit-gba-95-thin-pool-monitor · 28 pods", 30), "k3d gbandit-gba-95-… · 28 pods");
+        assert_eq!(
+            shorten("k3d gbandit-gba-95-thin-pool-monitor · 28 pods", 30),
+            "k3d gbandit-gba-95-… · 28 pods"
+        );
         assert_eq!(shorten("abcdefgh", 5), "abcd…");
     }
 }

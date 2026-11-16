@@ -16,6 +16,9 @@
 //! CPU likaså: cgroupens usage_usec, avläst i början och slutet av
 //! mätfönstret, räknar även processer som hann avslutas däremellan
 //! (Kubernetes probes, korta exec). En processumma missar dem.
+//!
+//! Disk-IO likaså, ur io.stat. Den finns bara där io-controllern är påslagen
+//! (oftast system.slice och kubepods.slice); annars summeras processerna.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -59,7 +62,10 @@ pub enum Unit {
     /// Kubernetes direkt på värden: alla pods plus kontrollplanets tjänst.
     Kube,
     /// qemu utan egen cgroup, med namnet ur `-name`.
-    Vm { launcher: &'static str, name: String },
+    Vm {
+        launcher: &'static str,
+        name: String,
+    },
 }
 
 pub struct Membership {
@@ -79,12 +85,21 @@ pub fn vm(cgroup: Option<&str>, name: String) -> Membership {
     let comps: Vec<&str> = cgroup.unwrap_or("").split('/').collect();
     let launcher = if comps.contains(&"incus.service") {
         "incus"
-    } else if comps.iter().any(|c| *c == "lxd.service" || c.starts_with("snap.lxd.")) {
+    } else if comps
+        .iter()
+        .any(|c| *c == "lxd.service" || c.starts_with("snap.lxd."))
+    {
         "lxd"
     } else {
         "qemu"
     };
-    Membership { unit: Unit::Vm { launcher, name }, dir: String::new(), pod: None, distro: None, own_cgroup: false }
+    Membership {
+        unit: Unit::Vm { launcher, name },
+        dir: String::new(),
+        pod: None,
+        distro: None,
+        own_cgroup: false,
+    }
 }
 
 /// VM-namnet ur qemus argv: `-name vm1`, `-name vm1,process=…` eller
@@ -126,7 +141,11 @@ pub fn cgroup_path(pid: u32) -> Option<String> {
     lines
         .iter()
         .find(|(ctl, _)| ctl.is_empty())
-        .or_else(|| lines.iter().find(|(ctl, _)| ctl.split(',').any(|c| c == "memory")))
+        .or_else(|| {
+            lines
+                .iter()
+                .find(|(ctl, _)| ctl.split(',').any(|c| c == "memory"))
+        })
         .or(lines.first())
         .map(|(_, path)| path.to_string())
 }
@@ -154,13 +173,47 @@ pub fn classify(path: &str) -> Option<Membership> {
         } else if let Some((runtime, id)) = scoped_container(c) {
             Some((Unit::Container { runtime, id }, i, None))
         } else if let (Some(runtime), Some(id)) = (cgroupfs_parent(c), next.filter(|n| is_id(n))) {
-            Some((Unit::Container { runtime, id: id.to_string() }, i + 1, None))
-        } else if let Some(name) = c.strip_prefix("lxc.payload.").or_else(|| c.strip_prefix("lxc.monitor.")) {
-            Some((Unit::Named { kind: "lxc", name: name.to_string() }, i, None))
+            Some((
+                Unit::Container {
+                    runtime,
+                    id: id.to_string(),
+                },
+                i + 1,
+                None,
+            ))
+        } else if let Some(name) = c
+            .strip_prefix("lxc.payload.")
+            .or_else(|| c.strip_prefix("lxc.monitor."))
+        {
+            Some((
+                Unit::Named {
+                    kind: "lxc",
+                    name: name.to_string(),
+                },
+                i,
+                None,
+            ))
         } else if let (true, Some(name)) = (c == "lxc", next) {
-            Some((Unit::Named { kind: "lxc", name: name.to_string() }, i + 1, None))
-        } else if let Some(name) = c.strip_prefix("machine-").and_then(|n| n.strip_suffix(".scope")) {
-            Some((Unit::Named { kind: "machine", name: unescape(name) }, i, None))
+            Some((
+                Unit::Named {
+                    kind: "lxc",
+                    name: name.to_string(),
+                },
+                i + 1,
+                None,
+            ))
+        } else if let Some(name) = c
+            .strip_prefix("machine-")
+            .and_then(|n| n.strip_suffix(".scope"))
+        {
+            Some((
+                Unit::Named {
+                    kind: "machine",
+                    name: unescape(name),
+                },
+                i,
+                None,
+            ))
         } else {
             None
         };
@@ -188,9 +241,11 @@ fn scoped_container(c: &str) -> Option<(Runtime, String)> {
         ("crio-conmon-", Runtime::Crio),
         ("crio-", Runtime::Crio),
     ];
-    PREFIXES
-        .iter()
-        .find_map(|(p, rt)| c.strip_prefix(p).filter(|id| is_id(id)).map(|id| (*rt, id.to_string())))
+    PREFIXES.iter().find_map(|(p, rt)| {
+        c.strip_prefix(p)
+            .filter(|id| is_id(id))
+            .map(|id| (*rt, id.to_string()))
+    })
 }
 
 /// cgroupfs-drivern lägger containern som en katalog med bara id:t.
@@ -217,8 +272,11 @@ fn control_plane(c: &str) -> Option<&'static str> {
 fn pod_uid(c: &str) -> Option<String> {
     let c = c.strip_suffix(".slice").unwrap_or(c);
     let uid = &c[c.rfind("pod")? + 3..];
-    (uid.len() >= 32 && uid.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-' || ch == '_'))
-        .then(|| uid.replace('_', "-"))
+    (uid.len() >= 32
+        && uid
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() || ch == '-' || ch == '_'))
+    .then(|| uid.replace('_', "-"))
 }
 
 /// Container-id: 64 hex-tecken.
@@ -232,7 +290,10 @@ fn unescape(s: &str) -> String {
     let mut rest = s;
     while let Some(i) = rest.find("\\x") {
         out.push_str(&rest[..i]);
-        match rest.get(i + 2..i + 4).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+        match rest
+            .get(i + 2..i + 4)
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
             Some(b) => {
                 out.push(b as char);
                 rest = &rest[i + 4..];
@@ -306,9 +367,9 @@ impl Collector {
     }
 
     /// En rad per container, men containrar i samma kluster eller
-    /// compose-projekt slås ihop. `cgroup_cpu` är CPU per cgroup-katalog
+    /// compose-projekt slås ihop. `rates` är CPU och IO per cgroup-katalog
     /// under mätfönstret. Andra värdet: någon rad bygger på RSS.
-    pub fn groups(self, cgroup_cpu: &HashMap<String, u64>) -> (Vec<Group>, bool) {
+    pub fn groups(self, rates: &HashMap<String, Counters>) -> (Vec<Group>, bool) {
         let runtimes: HashSet<Runtime> = self
             .units
             .keys()
@@ -332,19 +393,39 @@ impl Collector {
         for (unit, acc) in self.units {
             let exact = cgroup_v2 && !acc.shared_with_tmux && !acc.no_cgroup;
             let mut usage = match exact.then(|| cgroup_mem(&acc.dirs)).flatten() {
-                Some((ram, swap)) => Usage { ram, swap, ..Default::default() },
+                Some((ram, swap)) => Usage {
+                    ram,
+                    swap,
+                    ..Default::default()
+                },
                 None => {
                     any_rss |= acc.rss_fallback;
-                    Usage { ram: acc.fallback.ram, swap: acc.fallback.swap, ..Default::default() }
+                    Usage {
+                        ram: acc.fallback.ram,
+                        swap: acc.fallback.swap,
+                        ..Default::default()
+                    }
                 }
             };
             // Alla kataloger måste ha mätts, annars blir summan för låg.
-            usage.cpu = exact
-                .then(|| acc.dirs.iter().map(|d| cgroup_cpu.get(d)).sum::<Option<u64>>())
-                .flatten()
-                .unwrap_or(acc.fallback.cpu);
+            let measured = |f: fn(&Counters) -> Option<u64>| {
+                exact
+                    .then(|| {
+                        acc.dirs
+                            .iter()
+                            .map(|d| rates.get(d).and_then(f))
+                            .sum::<Option<u64>>()
+                    })
+                    .flatten()
+            };
+            usage.cpu = measured(|c| c.cpu).unwrap_or(acc.fallback.cpu);
+            usage.read = measured(|c| c.io.map(|io| io.0)).unwrap_or(acc.fallback.read);
+            usage.write = measured(|c| c.io.map(|io| io.1)).unwrap_or(acc.fallback.write);
             let guest = match &unit {
-                Unit::Named { kind: "machine", name } => libvirt_guest(name),
+                Unit::Named {
+                    kind: "machine",
+                    name,
+                } => libvirt_guest(name),
                 _ => None,
             };
             let name = match (&unit, guest) {
@@ -381,7 +462,12 @@ impl Collector {
                 } else {
                     name
                 };
-                Group { name, vm: m.vm, procs: m.procs, usage: m.usage }
+                Group {
+                    name,
+                    vm: m.vm,
+                    procs: m.procs,
+                    usage: m.usage,
+                }
             })
             .collect();
         (groups, any_rss)
@@ -412,10 +498,49 @@ fn cgroup_mem(dirs: &HashSet<String>) -> Option<(u64, u64)> {
     Some((ram, swap))
 }
 
-/// Total CPU-tid för en cgroup och allt under den, i mikrosekunder (v2).
-pub fn cpu_usec(dir: &str) -> Option<u64> {
-    let stat = fs::read_to_string(Path::new(CGROUP_ROOT).join(dir).join("cpu.stat")).ok()?;
-    stat.lines().find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse().ok())
+/// CPU och disk-IO för en cgroup och allt under den (v2). Ur `counters`
+/// är det räknare: CPU-tid i mikrosekunder och IO som (lästa, skrivna)
+/// byte. Efter mätfönstret är det takt: CPU i hundradels procent av en
+/// kärna och IO i byte per sekund. None när filen saknas.
+#[derive(Clone, Copy, Default)]
+pub struct Counters {
+    pub cpu: Option<u64>,
+    pub io: Option<(u64, u64)>,
+}
+
+/// `disks` är de fysiska diskarnas "maj:min".
+pub fn counters(dir: &str, disks: &HashSet<String>) -> Counters {
+    let base = Path::new(CGROUP_ROOT).join(dir);
+    let cpu = fs::read_to_string(base.join("cpu.stat"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse().ok())
+        });
+    let io = fs::read_to_string(base.join("io.stat"))
+        .ok()
+        .map(|s| io_bytes(&s, disks));
+    Counters { cpu, io }
+}
+
+/// (rbytes, wbytes) ur io.stat, bara för `disks`. Staplade enheter (dm,
+/// loop) skulle räkna samma IO en gång till, och zram är minne.
+fn io_bytes(stat: &str, disks: &HashSet<String>) -> (u64, u64) {
+    let mut rw = (0, 0);
+    for line in stat.lines() {
+        let mut f = line.split_whitespace();
+        if !f.next().is_some_and(|dev| disks.contains(dev)) {
+            continue;
+        }
+        for kv in f {
+            match kv.split_once('=') {
+                Some(("rbytes", v)) => rw.0 += v.parse::<u64>().unwrap_or(0),
+                Some(("wbytes", v)) => rw.1 += v.parse::<u64>().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    rw
 }
 
 struct Info {
@@ -448,15 +573,25 @@ fn container_info(runtimes: &HashSet<Runtime>) -> HashMap<String, Info> {
         let mut fields = vec!["{{.ID}}".to_string(), "{{.Names}}".to_string()];
         fields.extend(GROUP_LABELS.iter().map(|(_, k)| label(k)));
         let format = fields.join("\t");
-        let Some(stdout) = run(cli, &["ps", "--no-trunc", "--format", &format]) else { continue };
+        let Some(stdout) = run(cli, &["ps", "--no-trunc", "--format", &format]) else {
+            continue;
+        };
         for line in stdout.lines() {
             let f: Vec<&str> = line.split('\t').collect();
-            let [id, name, labels @ ..] = f.as_slice() else { continue };
+            let [id, name, labels @ ..] = f.as_slice() else {
+                continue;
+            };
             let group = GROUP_LABELS.iter().zip(labels).find_map(|((kind, _), v)| {
                 let v = v.trim();
                 (!v.is_empty() && v != "<no value>").then(|| format!("{kind} {v}"))
             });
-            out.insert(id.to_string(), Info { name: name.to_string(), group });
+            out.insert(
+                id.to_string(),
+                Info {
+                    name: name.to_string(),
+                    group,
+                },
+            );
         }
     }
     out
@@ -504,11 +639,16 @@ mod tests {
 
     #[test]
     fn docker_systemd_and_cgroupfs() {
-        let docker = Some(Unit::Container { runtime: Runtime::Docker, id: ID.into() });
+        let docker = Some(Unit::Container {
+            runtime: Runtime::Docker,
+            id: ID.into(),
+        });
         assert!(unit(&format!("/system.slice/docker-{ID}.scope")) == docker);
         assert!(unit(&format!("/docker/{ID}")) == docker);
         // Rootless docker ligger under användarens systemd.
-        let rootless = format!("/user.slice/user-1000.slice/user@1000.service/docker.service/docker-{ID}.scope");
+        let rootless = format!(
+            "/user.slice/user-1000.slice/user@1000.service/docker.service/docker-{ID}.scope"
+        );
         assert!(unit(&rootless) == docker);
         // docker.service själv (dockerd) är ingen container.
         assert!(unit("/system.slice/docker.service").is_none());
@@ -516,7 +656,10 @@ mod tests {
 
     #[test]
     fn podman_container_and_conmon_are_one_unit() {
-        let podman = Some(Unit::Container { runtime: Runtime::Podman, id: ID.into() });
+        let podman = Some(Unit::Container {
+            runtime: Runtime::Podman,
+            id: ID.into(),
+        });
         assert!(unit(&format!("/machine.slice/libpod-{ID}.scope/container")) == podman);
         assert!(unit(&format!("/machine.slice/libpod-conmon-{ID}.scope")) == podman);
     }
@@ -524,8 +667,17 @@ mod tests {
     #[test]
     fn cluster_in_docker_counts_as_the_container_with_pods() {
         let uid = "da5f8ec1-af33-4c49-bb87-b218e46f89b4";
-        let m = classify(&format!("/system.slice/docker-{ID}.scope/kubepods/besteffort/pod{uid}/{ID}")).unwrap();
-        assert!(m.unit == Unit::Container { runtime: Runtime::Docker, id: ID.into() });
+        let m = classify(&format!(
+            "/system.slice/docker-{ID}.scope/kubepods/besteffort/pod{uid}/{ID}"
+        ))
+        .unwrap();
+        assert!(
+            m.unit
+                == Unit::Container {
+                    runtime: Runtime::Docker,
+                    id: ID.into()
+                }
+        );
         assert_eq!(m.dir, format!("system.slice/docker-{ID}.scope"));
         assert_eq!(m.pod.as_deref(), Some(uid));
     }
@@ -536,9 +688,17 @@ mod tests {
         let m = classify(&format!("/{pod}/cri-containerd-{ID}.scope")).unwrap();
         assert!(m.unit == Unit::Kube);
         assert_eq!(m.dir, "kubepods.slice");
-        assert_eq!(m.pod.as_deref(), Some("b47535e5-06d1-488a-8805-eb7549deb89a"));
+        assert_eq!(
+            m.pod.as_deref(),
+            Some("b47535e5-06d1-488a-8805-eb7549deb89a")
+        );
         // QoS-klassens slice är ingen pod.
-        assert!(classify("/kubepods.slice/kubepods-besteffort.slice").unwrap().pod.is_none());
+        assert!(
+            classify("/kubepods.slice/kubepods-besteffort.slice")
+                .unwrap()
+                .pod
+                .is_none()
+        );
 
         let cp = classify("/system.slice/k3s.service").unwrap();
         assert!(cp.unit == Unit::Kube && cp.distro == Some("k3s"));
@@ -547,11 +707,17 @@ mod tests {
 
     #[test]
     fn lxc_and_machines() {
-        let lxc = Some(Unit::Named { kind: "lxc", name: "web".into() });
+        let lxc = Some(Unit::Named {
+            kind: "lxc",
+            name: "web".into(),
+        });
         assert!(unit("/lxc.payload.web/init.scope") == lxc);
         assert!(unit("/lxc.monitor.web") == lxc);
         assert!(unit("/lxc/web") == lxc);
-        let vm = Some(Unit::Named { kind: "machine", name: "qemu-1-ubuntu".into() });
+        let vm = Some(Unit::Named {
+            kind: "machine",
+            name: "qemu-1-ubuntu".into(),
+        });
         assert!(unit("/machine.slice/machine-qemu\\x2d1\\x2dubuntu.scope/libvirt") == vm);
     }
 
@@ -559,9 +725,18 @@ mod tests {
     fn qemu_names() {
         let argv = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
         let name = |s: &str| qemu_name(&argv(s));
-        assert_eq!(name("/usr/bin/qemu-system-x86_64 -S -name gbandit-vm -uuid 312c").as_deref(), Some("gbandit-vm"));
-        assert_eq!(name("qemu-system-aarch64 -name vm1,process=qemu-vm1").as_deref(), Some("vm1"));
-        assert_eq!(name("/usr/bin/qemu-kvm -name guest=ubuntu,debug-threads=on").as_deref(), Some("ubuntu"));
+        assert_eq!(
+            name("/usr/bin/qemu-system-x86_64 -S -name gbandit-vm -uuid 312c").as_deref(),
+            Some("gbandit-vm")
+        );
+        assert_eq!(
+            name("qemu-system-aarch64 -name vm1,process=qemu-vm1").as_deref(),
+            Some("vm1")
+        );
+        assert_eq!(
+            name("/usr/bin/qemu-kvm -name guest=ubuntu,debug-threads=on").as_deref(),
+            Some("ubuntu")
+        );
         assert!(name("qemu-system-x86_64 -m 4G").is_none());
         assert!(name("nvim -name foo").is_none());
     }
@@ -573,16 +748,35 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(launcher(Some("/system.slice/incus.service")), "incus");
-        assert_eq!(launcher(Some("/system.slice/snap.lxd.daemon.service")), "lxd");
-        assert_eq!(launcher(Some("/user.slice/user-1000.slice/session-2.scope")), "qemu");
+        assert_eq!(
+            launcher(Some("/system.slice/snap.lxd.daemon.service")),
+            "lxd"
+        );
+        assert_eq!(
+            launcher(Some("/user.slice/user-1000.slice/session-2.scope")),
+            "qemu"
+        );
         assert_eq!(libvirt_guest("qemu-1-ubuntu"), Some("ubuntu"));
         assert_eq!(libvirt_guest("qemu-12-my-vm"), Some("my-vm"));
         assert!(libvirt_guest("debian-nspawn").is_none());
     }
 
     #[test]
+    fn io_stat_counts_only_physical_disks() {
+        let stat = "252:0 rbytes=100 wbytes=200 rios=1 wios=2 dbytes=0 dios=0\n\
+                    8:16 rbytes=1000 wbytes=2000 rios=3 wios=4 dbytes=0 dios=0 cost.usage=27\n\
+                    259:0 rbytes=5 wbytes=0 rios=1 wios=0 dbytes=0 dios=0\n";
+        let disks: HashSet<String> = ["8:16", "259:0"].map(String::from).into();
+        assert_eq!(io_bytes(stat, &disks), (1005, 2000));
+        assert_eq!(io_bytes("", &disks), (0, 0));
+    }
+
+    #[test]
     fn ordinary_processes_are_not_containers() {
-        assert!(unit("/user.slice/user-1000.slice/user@1000.service/app.slice/app-tmux.scope").is_none());
+        assert!(
+            unit("/user.slice/user-1000.slice/user@1000.service/app.slice/app-tmux.scope")
+                .is_none()
+        );
         assert!(unit("/").is_none());
         assert!(unit("/init.scope").is_none());
     }
