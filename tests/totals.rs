@@ -23,7 +23,11 @@ fn run(args: &[&str]) -> Table {
         .env("NO_COLOR", "1")
         .output()
         .expect("running the binary");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     parse(&String::from_utf8(out.stdout).unwrap())
 }
 
@@ -71,7 +75,10 @@ fn parse(text: &str) -> Table {
             machine = s.starts_with("[machine]");
             t.sessions.push(vals(l));
         } else if machine {
-            t.machine_rows.push((s.trim_start()[..s.trim_start().find("  ").unwrap()].to_string(), vals(l)));
+            t.machine_rows.push((
+                s.trim_start()[..s.trim_start().find("  ").unwrap()].to_string(),
+                vals(l),
+            ));
         }
     }
     t
@@ -123,20 +130,39 @@ fn check(t: &Table) {
     }
 
     let (ram_used, _) = summary(t, "RAM");
-    close("total RAM vs RAM used", t.total[1], ram_used, t.mem_total * 0.03);
+    close(
+        "total RAM vs RAM used",
+        t.total[1],
+        ram_used,
+        t.mem_total * 0.03,
+    );
 
     let (swap_used, swap_size) = summary(t, "swap");
-    close("total swap vs swap used", t.total[2], swap_used, 0.1 * GB + swap_size * 0.01);
+    close(
+        "total swap vs swap used",
+        t.total[2],
+        swap_used,
+        0.1 * GB + swap_size * 0.01,
+    );
 
     // Tabellen och /proc/stat läses inte i exakt samma ögonblick.
     let (cpu_used, cpu_size) = summary(t, "CPU");
-    close("total CPU vs CPU used", t.total[3], cpu_used, cpu_size * 0.1);
+    close(
+        "total CPU vs CPU used",
+        t.total[3],
+        cpu_used,
+        cpu_size * 0.1,
+    );
 
     // Det som inte förklaras ska vara litet. [other swap] kan vara stort med
     // rätta (utswappat delat minne), så det lämnas.
     for (name, v) in &t.machine_rows {
         if name == "[other RAM]" {
-            assert!(v[1] < t.mem_total * 0.05, "[other RAM] is {:.1} GB", v[1] / GB);
+            assert!(
+                v[1] < t.mem_total * 0.05,
+                "[other RAM] is {:.1} GB",
+                v[1] / GB
+            );
         }
     }
 }

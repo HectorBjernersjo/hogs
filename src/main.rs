@@ -1870,13 +1870,20 @@ mod tests {
         assert_eq!(before.ppid, std::os::unix::process::parent_id());
         // Minst en sekund CPU i ett barn som väntas in.
         let ok = std::process::Command::new("sh")
-            .args(["-c", "end=$(($(date +%s) + 2)); while [ $(date +%s) -lt $end ]; do :; done"])
+            .args([
+                "-c",
+                "end=$(($(date +%s) + 2)); while [ $(date +%s) -lt $end ]; do :; done",
+            ])
             .status()
             .unwrap()
             .success();
         assert!(ok);
         let after = cpu_ticks(me).unwrap();
-        assert!(after.children - before.children >= 50, "{}", after.children - before.children);
+        assert!(
+            after.children - before.children >= 50,
+            "{}",
+            after.children - before.children
+        );
     }
 
     #[test]
