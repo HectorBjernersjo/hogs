@@ -303,7 +303,8 @@ fn main() {
             }
             (None, None) => OUTSIDE.to_string(),
         };
-        any_rss_fallback |= !p.pss;
+        // Kärntrådar har ingen smaps_rollup men heller inget minne.
+        any_rss_fallback |= !p.pss && usage.mem() > 0;
         // Flera VM:ar i samma session ska gå att skilja åt.
         let row = match &p.vm {
             Some(vm) => format!("qemu {vm}"),
@@ -536,7 +537,11 @@ fn main() {
             "{}",
             paint.w(
                 Paint::DIM,
-                "(some processes could not be read as PSS; RSS/VmSwap used instead, may overcount shared memory)",
+                if running_as_root() {
+                    "(some processes could not be read as PSS; RSS/VmSwap used instead, may overcount shared memory)"
+                } else {
+                    "(other users' processes could not be read as PSS; RSS/VmSwap used instead, may overcount shared memory. sudo gives exact numbers)"
+                },
             )
         );
     }
@@ -1471,11 +1476,25 @@ fn tmux_pane_from_environ(base: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn running_as_root() -> bool {
+    fs::read_to_string("/proc/self/status").is_ok_and(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .and_then(|v| v.split_whitespace().nth(1)) // effektivt uid
+            == Some("0")
+    })
+}
+
 /// Panes via `tmux list-panes -a`: (pane_pid -> session, pane_id -> session).
 fn tmux_panes() -> (HashMap<u32, String>, HashMap<String, String>) {
     let mut by_pid = HashMap::new();
     let mut by_id = HashMap::new();
-    let Ok(out) = Command::new("tmux")
+    let mut tmux = Command::new("tmux");
+    // Under sudo letar tmux efter roots server; sessionerna är användarens.
+    if let Some(uid) = env::var("SUDO_UID").ok().filter(|_| running_as_root()) {
+        tmux.args(["-S", &format!("/tmp/tmux-{uid}/default")]);
+    }
+    let Ok(out) = tmux
         .args([
             "list-panes",
             "-a",
