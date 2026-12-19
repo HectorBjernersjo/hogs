@@ -1,4 +1,4 @@
-# How ttop works
+# How hogs works
 
 - **Session:** a process belongs to the tmux session whose pane is in its
   parent chain. Orphaned daemons are caught through `TMUX_PANE` in the
@@ -10,7 +10,7 @@
   session they show up as `qemu <name>` instead of a shared row.
 - Everything else ends up in `[outside tmux]`.
 - **Memory:** PSS and SwapPss from `/proc/<pid>/smaps_rollup`, so shared memory
-  is counted proportionally. Processes ttop may not read (other users') fall
+  is counted proportionally. Processes hogs may not read (other users') fall
   back to RSS and VmSwap, which can count shared memory more than once.
 - **[machine]:** memory, CPU and IO that no process owns, so the total row
   matches the summary at the bottom:
@@ -31,13 +31,13 @@
     memory ends up here. Two known sources: a VM's RAM, which Incus creates
     as a memfd and the kernel charges to `incus.service` instead of qemu,
     and memory from services that have exited, whose swap the kernel moves
-    to the parent cgroup when theirs is removed. Without root ttop cannot
+    to the parent cgroup when theirs is removed. Without root hogs cannot
     tell which VM or which service.
   - `[other CPU]`: what is left, such as processes whose parent also exited
     before the sample ended, and steal time.
 - **RAM summary:** used is what the rows add up to, everything except free
   memory and the page cache no process maps. `Cached` in `/proc/meminfo`
-  includes `Shmem`, which cannot be dropped, so ttop subtracts it. Available
+  includes `Shmem`, which cannot be dropped, so hogs subtracts it. Available
   is that cache plus free memory.
 - **CPU:** measured over one second and shown as a percentage of one core
   (400% = four full cores). A process that exits during the sample counts on

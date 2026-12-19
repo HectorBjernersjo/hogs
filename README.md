@@ -1,12 +1,12 @@
-# ttop
+# hogs
 
-What's eating my machine? `ttop` shows memory (RAM + swap), CPU and disk IO
+What's eating my machine? `hogs` shows memory (RAM + swap), CPU and disk IO
 grouped by tmux session, and within each session by process type. At the
 bottom it shows how much the machine is waiting on memory, CPU and IO
 (pressure).
 
 ```
-$ ttop      # excerpt
+$ hogs      # excerpt
                                         procs     total       RAM      swap       CPU        IO  █ RAM  ▓ swap
 … 22 more sessions                         54    821 MB    304 MB    517 MB      5.0%   12 kB/s  ▎
 
@@ -74,25 +74,27 @@ IO                                                        95 MB/s               
 ## Install
 
 ```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/HectorBjernersjo/ttop/releases/latest/download/ttop-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/HectorBjernersjo/hogs/releases/latest/download/hogs-installer.sh | sh
 ```
 
 The binary goes into `~/.local/bin`. Prebuilt binaries are also on
-[Releases](https://github.com/HectorBjernersjo/ttop/releases), or build it yourself:
+[Releases](https://github.com/HectorBjernersjo/hogs/releases), or build it yourself:
 
 ```sh
-cargo install --git https://github.com/HectorBjernersjo/ttop
+cargo install --git https://github.com/HectorBjernersjo/hogs
 ```
 
-ttop reads `/proc`, so it only works on Linux.
+hogs reads `/proc`, so it only works on Linux.
 
 ## Usage
 
 ```sh
-ttop          # sort by memory (default)
-ttop --cpu    # sort by CPU
-ttop --io     # sort by disk IO (read + write)
-ttop --all    # show every row and session, not just the big ones
+hogs          # sort by memory (default)
+hogs --cpu    # sort by CPU
+hogs --io     # sort by disk IO (read + write)
+hogs --all    # show every row and session, not just the big ones
+hogs --watch  # redraw every two seconds
+sudo hogs     # exact numbers for other users' processes too (VMs, daemons)
 ```
 
 See [how it works](docs/how-it-works.md) for how processes are grouped and measured.

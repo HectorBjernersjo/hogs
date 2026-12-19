@@ -1,4 +1,4 @@
-//! ttop — vad äter min maskin, per tmux-session.
+//! hogs — vad äter min maskin, per tmux-session.
 //!
 //! Grupperar alla processer per tmux-session (sessioner sorterade på total
 //! förbrukning), och inom varje session per processtyp. Containrar,
@@ -28,7 +28,7 @@
 //! läses, minst en sekund emellan. Barn som dör under fönstret räknas på
 //! föräldern genom dess cutime+cstime. Den dyra minnesläsningen ryms alltså i
 //! mätfönstret och kostar ingen extra tid. Visas i procent av en kärna, så
-//! 400 % är fyra fulla kärnor. ttops eget arbete räknas inte.
+//! 400 % är fyra fulla kärnor. hogs eget arbete räknas inte.
 //!
 //! IO: read_bytes + write_bytes ur /proc/<pid>/io under samma fönster, i
 //! byte per sekund. Det är disk-IO, inte läsningar ur page cache. Skrivning
@@ -71,7 +71,7 @@ fn take_frame() -> String {
     FRAME.with(|f| std::mem::take(&mut *f.borrow_mut()))
 }
 
-/// Avslutar tyst när läsaren stängt pipen (`ttop | head`) i stället för att
+/// Avslutar tyst när läsaren stängt pipen (`hogs | head`) i stället för att
 /// panika.
 fn emit(s: &str) {
     use std::io::Write;
@@ -270,7 +270,7 @@ fn main() {
             "-i" | "--io" => sort = Metric::Io,
             "-h" | "--help" => {
                 println!(
-                    "ttop [--mem|--cpu|--io] [--all] [--watch]\n  memory (RAM + swap), CPU and disk IO per tmux session; CPU and IO are sampled for at least one second\n  containers, VMs and Kubernetes outside tmux get one row per container, VM or cluster\n  --mem    sort by memory (default)\n  --cpu    sort by CPU\n  --io     sort by disk IO (read + write)\n  --all    show every row and session\n  --watch  redraw every two seconds until Ctrl-C"
+                    "hogs [--mem|--cpu|--io] [--all] [--watch]\n  memory (RAM + swap), CPU and disk IO per tmux session; CPU and IO are sampled for at least one second\n  containers, VMs and Kubernetes outside tmux get one row per container, VM or cluster\n  --mem    sort by memory (default)\n  --cpu    sort by CPU\n  --io     sort by disk IO (read + write)\n  --all    show every row and session\n  --watch  redraw every two seconds until Ctrl-C"
                 );
                 return;
             }
@@ -895,7 +895,7 @@ struct Start {
 struct Sample {
     secs: f64,
     cores: u64,
-    /// Hela maskinen enligt /proc/stat, utan ttop själv. Räknar till
+    /// Hela maskinen enligt /proc/stat, utan hogs själv. Räknar till
     /// skillnad från processerna även de som hann avslutas.
     machine: Option<u64>,
     /// Den del av machine som gick till avbrott (irq och softirq).

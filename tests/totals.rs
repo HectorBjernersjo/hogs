@@ -18,7 +18,7 @@ struct Table {
 }
 
 fn run(args: &[&str]) -> Table {
-    let out = Command::new(env!("CARGO_BIN_EXE_ttop"))
+    let out = Command::new(env!("CARGO_BIN_EXE_hogs"))
         .args(args)
         .env("NO_COLOR", "1")
         .output()
