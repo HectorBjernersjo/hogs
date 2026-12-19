@@ -54,18 +54,48 @@ use std::time::{Duration, Instant};
 
 mod containers;
 
-/// println! som avslutar tyst när läsaren stängt pipen (`ttop | head`),
-/// istället för att panika.
+thread_local! {
+    /// En hel bild, så att --watch kan skriva den i ett svep.
+    static FRAME: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// En rad till bilden.
 macro_rules! out {
     ($($arg:tt)*) => {{
-        use std::io::Write;
-        if let Err(e) = writeln!(std::io::stdout(), $($arg)*) {
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
-                std::process::exit(0);
-            }
-            panic!("could not write to stdout: {e}");
-        }
+        use std::fmt::Write;
+        FRAME.with(|f| writeln!(f.borrow_mut(), $($arg)*).expect("writing to a String"));
     }};
+}
+
+fn take_frame() -> String {
+    FRAME.with(|f| std::mem::take(&mut *f.borrow_mut()))
+}
+
+/// Avslutar tyst när läsaren stängt pipen (`ttop | head`) i stället för att
+/// panika.
+fn emit(s: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = stdout.write_all(s.as_bytes()).and_then(|_| stdout.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        panic!("could not write to stdout: {e}");
+    }
+}
+
+/// Terminalens höjd, om stdin är en terminal.
+fn terminal_rows() -> Option<usize> {
+    let out = Command::new("stty")
+        .arg("size")
+        .stdin(std::process::Stdio::inherit())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 const OUTSIDE: &str = "[outside tmux]";
@@ -225,18 +255,22 @@ impl Paint {
     }
 }
 
+const WATCH_EVERY: Duration = Duration::from_secs(2);
+
 fn main() {
     let mut all = false;
+    let mut watch = false;
     let mut sort = Metric::Mem;
     for a in env::args().skip(1) {
         match a.as_str() {
             "-a" | "--all" => all = true,
+            "-w" | "--watch" => watch = true,
             "-c" | "--cpu" => sort = Metric::Cpu,
             "-m" | "--mem" => sort = Metric::Mem,
             "-i" | "--io" => sort = Metric::Io,
             "-h" | "--help" => {
-                out!(
-                    "ttop [--mem|--cpu|--io] [--all]\n  memory (RAM + swap), CPU and disk IO per tmux session; CPU and IO are sampled for at least one second\n  containers, VMs and Kubernetes outside tmux get one row per container, VM or cluster\n  --mem  sort by memory (default)\n  --cpu  sort by CPU\n  --io   sort by disk IO (read + write)\n  --all  show every row and session"
+                println!(
+                    "ttop [--mem|--cpu|--io] [--all] [--watch]\n  memory (RAM + swap), CPU and disk IO per tmux session; CPU and IO are sampled for at least one second\n  containers, VMs and Kubernetes outside tmux get one row per container, VM or cluster\n  --mem    sort by memory (default)\n  --cpu    sort by CPU\n  --io     sort by disk IO (read + write)\n  --all    show every row and session\n  --watch  redraw every two seconds until Ctrl-C"
                 );
                 return;
             }
@@ -249,7 +283,35 @@ fn main() {
     let paint = Paint {
         on: std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none(),
     };
+    if !watch {
+        report(all, sort, paint);
+        emit(&take_frame());
+        return;
+    }
+    loop {
+        let began = Instant::now();
+        report(all, sort, paint);
+        let frame = take_frame();
+        // Det största står längst ner, så det är toppen som får ge vika.
+        let lines: Vec<&str> = frame.lines().collect();
+        let keep = terminal_rows().map_or(lines.len(), |r| r.saturating_sub(1));
+        let shown = &lines[lines.len().saturating_sub(keep)..];
+        // Till hemläget och skriv över rad för rad: inget flimmer.
+        let mut screen = String::from("\x1b[H");
+        for l in shown {
+            screen += l;
+            screen += "\x1b[K\n";
+        }
+        screen += "\x1b[J";
+        emit(&screen);
+        if let Some(rest) = WATCH_EVERY.checked_sub(began.elapsed()) {
+            thread::sleep(rest);
+        }
+    }
+}
 
+/// En bild: mät, gruppera och skriv tabellen med out!.
+fn report(all: bool, sort: Metric, paint: Paint) {
     let start = Start::take();
     let mut procs = read_procs();
     let sample = start.finish(&mut procs);
